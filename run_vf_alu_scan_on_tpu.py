@@ -36,6 +36,19 @@ EVENT_PREFIX = "VF_SCAN_EVENT "
 CHUNK_START = 0x155
 CODE_START, CODE_END = 0x216, 0x8816
 BUNDLE_SIZE = 64
+# Opcode dispatch names recovered from the local libtpu 0.0.51 decoder.
+# Device observations use libtpu 0.0.50; names are annotations, not proof of
+# complete semantics in the fixed x+1 program.
+KNOWN_OPCODE_NAMES = {
+    0x09: "vector_logical_shift_left",
+    0x0a: "vector_logical_shift_right",
+    0x0b: "vector_arithmetic_shift_right",
+    0x0c: "vector_float_add",
+    0x0d: "vector_float_subtract",
+    0x0e: "vector_float_multiply",
+    0x0f: "vector_float_max",
+    0x7f: "vector_select_not_vmsk15",
+}
 
 
 def utc_now():
@@ -328,7 +341,8 @@ def render_html(summary):
     for opcode in range(128):
         row = summary["cases"].get(str(opcode))
         outcome = row["outcome"] if row else "untested"
-        title = f"0x{opcode:02x}: {outcome}"
+        name = KNOWN_OPCODE_NAMES.get(opcode)
+        title = f"0x{opcode:02x}: {name or 'decoder name unrecorded'}; {outcome}"
         if row:
             title += f"; phase={row.get('last_phase')}; elapsed={row.get('elapsed_seconds')}s"
             if row.get("error"):
@@ -347,7 +361,8 @@ def render_html(summary):
         stdout = html.escape(row["stdout_log"], quote=True)
         stderr = html.escape(row["stderr_log"], quote=True)
         table_rows.append(
-            f"<tr><td>0x{opcode:02x}</td><td>{html.escape(row['outcome'])}</td>"
+            f"<tr><td>0x{opcode:02x}</td><td>{html.escape(KNOWN_OPCODE_NAMES.get(opcode, '—'))}</td>"
+            f"<td>{html.escape(row['outcome'])}</td>"
             f"<td>{html.escape(str(row.get('last_phase')))}</td>"
             f"<td>{html.escape(sample)}</td><td>{html.escape(issue)}</td>"
             f'<td><a href="{stdout}">stdout</a> · <a href="{stderr}">stderr</a></td></tr>')
@@ -360,13 +375,14 @@ def render_html(summary):
             ".legend{display:flex;flex-wrap:wrap;gap:12px;margin:1.5rem 0}"
             ".legend span{display:flex;align-items:center;gap:4px}.legend i{width:13px;height:13px;display:inline-block}"
             "table{border-collapse:collapse;width:100%;margin-top:2rem}th,td{border-bottom:1px solid #ddd;padding:7px;text-align:left;vertical-align:top}"
-            "td:nth-child(4){font:12px monospace;max-width:330px;overflow-wrap:anywhere}"
+            "td:nth-child(5){font:12px monospace;max-width:330px;overflow-wrap:anywhere}"
             "</style><h1>Viperfish VALU0 opcode scan</h1>"
             "<p>Each tile is one 7-bit opcode value in the active vector ALU slot of the x+1 program."
-            " It is not a complete instruction or a whole-ISA map. Colors describe observations, not validity.</p>"
+            " It is not a complete instruction or a whole-ISA map. Colors describe observations, not validity."
+            " Hover over a tile for its decoder name when known; names are from local libtpu 0.0.51.</p>"
             f"<p>{summary['completed_candidates']} of 128 candidates completed.</p>"
             f'<div class="legend">{legend}</div><div class="grid">{"".join(cells)}</div>'
-            "<h2>Observed candidates</h2><table><thead><tr><th>Opcode</th><th>Outcome</th>"
+            "<h2>Observed candidates</h2><table><thead><tr><th>Opcode</th><th>Decoder name</th><th>Outcome</th>"
             "<th>Last phase</th><th>First 8 values</th><th>Error</th><th>Logs</th></tr></thead>"
             f'<tbody>{"".join(table_rows)}</tbody></table>'
             "<p>See summary.json and journal.jsonl for exact results and full logs.</p></html>")

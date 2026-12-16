@@ -11,6 +11,10 @@ repository contains source code only. The known reference program was built
 with JAX 0.11.2 and libtpu 0.0.50; the generator requires its exact machine
 code SHA-256 and verifies the instruction field before writing any variant.
 
+The first TPU batch completed. [VF_ALU_SCAN_RESULTS.md](VF_ALU_SCAN_RESULTS.md)
+records its eight opcode observations, the decoder names, and the limits of
+what this one program can establish.
+
 ## Prepare
 
 On a TPU VM with JAX and libtpu, capture the x+1 program:
