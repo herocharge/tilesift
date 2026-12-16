@@ -70,6 +70,6 @@ SparseCore, or any firmware CPU. Follow-up seed programs can extend the
 corpus after the first outcomes are reviewed.
 
 The generator ran locally and validated all 128 artifacts. The runner's
-validation and failure-report path ran locally without a TPU. The first three
+validation and failure-report path ran locally without a TPU. The first four
 device batches and their decoder comparison are recorded in
 [VF_ALU_SCAN_RESULTS.md](VF_ALU_SCAN_RESULTS.md).

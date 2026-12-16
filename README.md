@@ -11,8 +11,8 @@ repository contains source code only. The known reference program was built
 with JAX 0.11.2 and libtpu 0.0.50; the generator requires its exact machine
 code SHA-256 and verifies the instruction field before writing any variant.
 
-The first three TPU batches completed. [VF_ALU_SCAN_RESULTS.md](VF_ALU_SCAN_RESULTS.md)
-records their 24 opcode observations, the decoder names, and the limits of
+The first four TPU runs reached 75 opcode values. [VF_ALU_SCAN_RESULTS.md](VF_ALU_SCAN_RESULTS.md)
+records their observations, the decoder names, and the limits of
 what this one program can establish.
 
 ## Prepare
@@ -52,6 +52,8 @@ canary after each. Run it again to resume. Results appear in
 refreshed after every trial and includes the manifest, exact attempted
 images, stdout/stderr, output bytes, software versions, and the last phase
 reached. `--max-cases` and `--timeout` set each invocation's limits.
+On resume, the runner reconciles completed child logs that lack a journal
+attempt row. Recovered rows retain unknown exit code and full elapsed time.
 
 ## Scope
 

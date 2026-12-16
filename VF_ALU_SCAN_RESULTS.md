@@ -104,15 +104,66 @@ The equal results of `0x10` through `0x12` do not make those operations
 equivalent: this input and the retained operand selectors do not distinguish
 their full semantics.
 
-## Next invocation
+## Fourth run (`diagnostics-4.tgz`)
 
-Run the same scanner command again in the same extracted scan directory:
+The original archive's summary counted 74 candidates and 77 successful
+canaries, stopping after `0x49` timed out. Its logs also contain three
+terminal events absent from the journal: an x+1 canary, a `0x23` execution
+error, and another x+1 canary. The log for `0x24` has a recorded attempt but
+its start row is absent. The archive omitted the `0x23` executable because
+artifact collection depended on the journal. The cause of the missing journal
+lines is not established by the archive.
+
+Reconciliation of complete child logs gives **75 attempted opcode values**,
+**79 successful canaries**, 54 different outputs, 19 execution errors, and
+one timeout. The original archive's 74 included images, 132 result vectors,
+and 302 referenced logs passed integrity checks. The reconciled archive adds
+the locally prepared `0x23` image and the three complete log-derived attempt
+rows; it contains 75 images, 134 checked result vectors, and 308 checked
+logs. Each recovered row marks the exit code and full elapsed time unknown.
+
+| Opcodes | Observed behavior | Decoder / interpretation |
+|---|---|---|
+| `0x17–0x18` | Both return `x` | Sublane rotate and permute; this seed does not distinguish their effect |
+| `0x19` | Narrow values in low byte, high 24 bits ones | Stochastic float32→IF8 conversion |
+| `0x1a` | Execution error | No decoder match for this complete encoding in local 0.0.51 |
+| `0x1b–0x22` | Distinct packing patterns | BF16 and bitfield pack families |
+| `0x23–0x24` | Execution errors | No decoder match for these complete encodings in local 0.0.51 |
+| `0x25–0x37` | All-zero output | No visible destination value in this seed; validity is unresolved |
+| `0x38–0x39` | Distinct packed bit patterns | Interleaved 8-bit and 4-bit pack families |
+| `0x3a–0x48` | 15 execution errors at the same reported sequencer tag/PC | No decoder match for these fixed encodings in local 0.0.51 |
+| `0x49` | Timed out during readback at 45 seconds | No decoder match for this fixed encoding in local 0.0.51 |
+
+The child for `0x49` reached `execute_call` and began `readback`, then the
+runner killed it after the timeout. The **next x+1 canary passed**. The
+execution errors also arose at readback and reported
+`TensorCoreSequencer:1:0xa3`; that report does not identify a specific
+instruction as their cause. These outcomes show that the fixed x+1 operand
+context is a poor semantic probe for much of this range. They do not prove
+that the error-producing values are undocumented instructions.
+
+The local 0.0.51 decoder maps `0x60–0x6f` to 16 mask-select variants and
+`0x70–0x7f` to their 16 inverted variants. Only `0x7f` has been tested in
+this seed. The intervening `0x4a–0x5f` values remain untested.
+
+The updated runner recovers complete orphan child logs before resuming, so
+`0x23` is not silently retried and the archive includes any candidate image
+named by a log. Replace the TPU VM's runner with this version before another
+scan. A resumed broad scan would begin at `0x4a`.
+
+## Next experiment
+
+The 45-second process timeout during readback and long run of errors warrant
+reviewing the remaining fixed encodings before another broad run. For further ISA coverage,
+use a known-good seed for VALU3's special operations or for the matrix
+extended/result slots; those cannot be characterized by this VALU0 x+1 seed.
+
+To resume the existing scan after updating the runner, use:
 
 ```sh
 python3 run_vf_alu_scan_on_tpu.py
 ```
 
-It resumes from the journal and tests `0x17` through `0x1e`, eight new
-values, with a canary after each. Send the refreshed
-`vf_alu0_scan_results/diagnostics.tgz` afterward. If the runner stops after
-an abnormal case, preserve that archive before changing anything.
+The runner again checks a canary after each candidate and stops after a
+timeout or failed canary. Preserve the refreshed
+`vf_alu0_scan_results/diagnostics.tgz` if it stops.

@@ -18,6 +18,7 @@ import os
 import pickle
 import pickletools
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -63,8 +64,29 @@ KNOWN_OPCODE_NAMES = {
     0x14: "vector_convert_f32_to_bf16_stochastic",
     0x15: "vector_convert_f32_to_hf16_stochastic",
     0x16: "vector_move",
-    0x7f: "vector_select_not_vmsk15",
+    0x17: "sublane_rotate",
+    0x18: "sublane_permute",
+    0x19: "vector_convert_f32_to_if8_stochastic",
+    0x1a: "no decoder match for fixed encoding",
+    0x1b: "pack_bf16_interleaved",
+    0x1c: "pack_16_bit_bitfield_interleaved",
+    0x1d: "pack_bf16_compressed",
+    0x1e: "pack_16_bit_bitfield_compressed",
+    0x1f: "pack_8_bit_bitfield_compressed",
+    0x20: "pack_4_bit_bitfield_compressed",
+    0x21: "pack_2_bit_bitfield_compressed",
+    0x22: "pack_1_bit_bitfield_compressed",
+    0x23: "no decoder match for fixed encoding",
+    0x24: "no decoder match for fixed encoding",
+    0x38: "pack_8_bit_bitfield_interleaved",
+    0x39: "pack_4_bit_bitfield_interleaved",
 }
+KNOWN_OPCODE_NAMES.update({value: "no decoder match for fixed encoding"
+                           for value in range(0x3a, 0x4a)})
+KNOWN_OPCODE_NAMES.update({0x60 + index: f"vector_select_vmsk{index}"
+                           for index in range(16)})
+KNOWN_OPCODE_NAMES.update({0x70 + index: f"vector_select_not_vmsk{index}"
+                           for index in range(16)})
 
 
 def utc_now():
@@ -268,6 +290,74 @@ def decode_log_events(path):
     return events
 
 
+def recover_orphan_attempts(output_dir, journal):
+    """Reconcile completed child logs whose attempt row is missing.
+
+    A child result/error event is evidence of its last reached phase, but it
+    cannot recover the parent's exit code or full elapsed time. Preserve that
+    uncertainty in the reconstructed journal row.
+    """
+    rows = read_journal(journal)
+    recorded = {row["attempt_id"] for row in rows if row.get("kind") == "attempt"}
+    logs = output_dir / "logs"
+    if not logs.exists():
+        return 0
+    recovered = 0
+    for stdout_path in sorted(logs.glob("*.stdout.txt")):
+        attempt_id = stdout_path.name.removesuffix(".stdout.txt")
+        match = re.fullmatch(r"[0-9]+_(candidate|canary)_op_([0-9a-f]{2})", attempt_id)
+        if not match or attempt_id in recorded:
+            continue
+        role, opcode_hex = match.groups()
+        opcode = int(opcode_hex, 16)
+        if opcode > 127:
+            continue
+        stderr_path = logs / f"{attempt_id}.stderr.txt"
+        if not stderr_path.is_file():
+            continue
+        events = decode_log_events(stdout_path)
+        result_event = next((e for e in reversed(events) if e.get("kind") == "result"), None)
+        error_event = next((e for e in reversed(events) if e.get("kind") == "error"), None)
+        if result_event is None and error_event is None:
+            continue
+        if result_event is not None:
+            try:
+                output_bytes = base64.b64decode(result_event["output_base64"], validate=True)
+                output_valid = sha256(output_bytes) == result_event["output_sha256"]
+            except (KeyError, ValueError):
+                output_valid = False
+            if not output_valid or not any(e.get("kind") == "phase_done" and
+                                           e.get("phase") == "readback" for e in events):
+                continue
+        terminal = result_event if result_event is not None else error_event
+        if terminal.get("case_id") != f"op_{opcode:02x}":
+            continue
+        outcome = result_event.get("outcome") if result_event is not None else "error"
+        if outcome not in ("x_plus_one", "different_output", "error"):
+            continue
+        last_phase = next((e.get("phase") for e in reversed(events)
+                           if e.get("kind") == "phase_start"), None)
+        row = {
+            "kind": "attempt", "utc": terminal.get("utc", utc_now()),
+            "attempt_id": attempt_id, "role": role, "case_id": f"op_{opcode:02x}",
+            "opcode": opcode, "outcome": outcome,
+            "return_code": None, "timed_out": False, "interrupted": False,
+            "timeout_seconds": None, "elapsed_seconds": None,
+            "last_phase": last_phase, "result": result_event, "error": error_event,
+            "stdout_log": str(stdout_path.relative_to(output_dir)),
+            "stderr_log": str(stderr_path.relative_to(output_dir)),
+            "stdout_sha256": sha256(stdout_path.read_bytes()),
+            "stderr_sha256": sha256(stderr_path.read_bytes()),
+            "stdout_tail": stdout_path.read_text(errors="replace")[-4000:],
+            "stderr_tail": stderr_path.read_text(errors="replace")[-4000:],
+            "recovered_from_logs": True,
+        }
+        append_journal(journal, row)
+        recorded.add(attempt_id)
+        recovered += 1
+    return recovered
+
+
 def run_one(case, kind, output_dir, timeout_seconds, journal):
     case_id = case["case_id"]
     attempt_id = f"{int(time.time_ns())}_{kind}_{case_id}"
@@ -336,7 +426,8 @@ def run_one(case, kind, output_dir, timeout_seconds, journal):
 
 
 def summarize(manifest, journal_rows):
-    attempts = [row for row in journal_rows if row.get("kind") == "attempt"]
+    attempts = sorted((row for row in journal_rows if row.get("kind") == "attempt"),
+                      key=lambda row: int(row["attempt_id"].split("_", 1)[0]))
     cases = {row["opcode"]: row for row in attempts if row["role"] == "candidate"}
     counts = {}
     for row in cases.values():
@@ -345,6 +436,8 @@ def summarize(manifest, journal_rows):
             "completed_candidates": len(cases), "total_candidates": 128,
             "outcome_counts": counts, "cases": {str(k): v for k, v in sorted(cases.items())},
             "canary_attempts": [row for row in attempts if row["role"] == "canary"],
+            "recovered_attempts": [row["attempt_id"] for row in attempts
+                                   if row.get("recovered_from_logs")],
             "incomplete_starts": [row for row in journal_rows if row.get("kind") == "start"
                                   and not any(a["attempt_id"] == row["attempt_id"] for a in attempts)]}
 
@@ -363,8 +456,9 @@ def render_html(summary):
             title += f"; phase={row.get('last_phase')}; elapsed={row.get('elapsed_seconds')}s"
             if row.get("error"):
                 title += f"; {row['error'].get('error_type')}: {row['error'].get('error_message')}"
+        border = "2px dashed #263849" if name == "no decoder match for fixed encoding" else "2px solid transparent"
         cells.append(f'<div class="tile" title="{html.escape(title, quote=True)}" '
-                     f'style="background:{colors.get(outcome, "#808080")}">'
+                     f'style="background:{colors.get(outcome, "#808080")};border:{border}">'
                      f'{opcode:02x}<small>{html.escape(outcome)}</small></div>')
     legend = " ".join(f'<span><i style="background:{color}"></i>{html.escape(name)}</span>'
                       for name, color in colors.items())
@@ -376,10 +470,11 @@ def render_html(summary):
         issue = f"{error.get('error_type', '')}: {error.get('error_message', '')}" if error else ""
         stdout = html.escape(row["stdout_log"], quote=True)
         stderr = html.escape(row["stderr_log"], quote=True)
+        phase = str(row.get("last_phase")) + (" (recovered log)" if row.get("recovered_from_logs") else "")
         table_rows.append(
             f"<tr><td>0x{opcode:02x}</td><td>{html.escape(KNOWN_OPCODE_NAMES.get(opcode, '—'))}</td>"
             f"<td>{html.escape(row['outcome'])}</td>"
-            f"<td>{html.escape(str(row.get('last_phase')))}</td>"
+            f"<td>{html.escape(phase)}</td>"
             f"<td>{html.escape(sample)}</td><td>{html.escape(issue)}</td>"
             f'<td><a href="{stdout}">stdout</a> · <a href="{stderr}">stderr</a></td></tr>')
     return ("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
@@ -396,7 +491,10 @@ def render_html(summary):
             "<p>Each tile is one 7-bit opcode value in the active vector ALU slot of the x+1 program."
             " It is not a complete instruction or a whole-ISA map. Colors describe observations, not validity."
             " Hover over a tile for its decoder name when known; names are from local libtpu 0.0.51.</p>"
+            "<p>A dashed border means the local decoder has no match for the full fixed encoding;"
+            " it does not identify an undocumented hardware operation.</p>"
             f"<p>{summary['completed_candidates']} of 128 candidates completed.</p>"
+            f"<p>{len(summary.get('recovered_attempts', []))} attempt records recovered from complete child logs.</p>"
             f'<div class="legend">{legend}</div><div class="grid">{"".join(cells)}</div>'
             "<h2>Observed candidates</h2><table><thead><tr><th>Opcode</th><th>Decoder name</th><th>Outcome</th>"
             "<th>Last phase</th><th>First 8 values</th><th>Error</th><th>Logs</th></tr></thead>"
@@ -428,6 +526,12 @@ def archive_reports(output_dir, summary):
                     archive.add(path, arcname=Path("results") / path.relative_to(output_dir))
         attempted = {int(k) for k in summary["cases"]}
         attempted.add(12)
+        if logs.exists():
+            for path in logs.glob("*_candidate_op_*.stdout.txt"):
+                match = re.fullmatch(r"[0-9]+_candidate_op_([0-9a-f]{2})\.stdout\.txt",
+                                     path.name)
+                if match and int(match.group(1), 16) < 128:
+                    attempted.add(int(match.group(1), 16))
         for opcode in sorted(attempted):
             path = SCAN / "artifacts" / f"op_{opcode:02x}.pkl"
             archive.add(path, arcname=Path("scan") / path.relative_to(SCAN))
@@ -453,6 +557,9 @@ def parent(args):
                     "artifact_validation": validated}
         run_info_path.write_text(json.dumps(run_info, indent=2) + "\n")
     journal = output_dir / "journal.jsonl"
+    recovered = recover_orphan_attempts(output_dir, journal)
+    if recovered:
+        print(json.dumps({"recovered_attempts_from_logs": recovered}), flush=True)
     journal_rows = read_journal(journal)
     already_done = {row["opcode"] for row in journal_rows
                     if row.get("kind") == "attempt" and row.get("role") == "candidate"}
