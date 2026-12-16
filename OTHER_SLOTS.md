@@ -6,8 +6,8 @@ older 41-byte Jellyfish field map does not apply to these executables.
 
 ## What the current evidence gives us
 
-The local libtpu 0.0.51 VXC ISA namespace contains separate decoders for
-these physical fields:
+The local libtpu 0.0.51 VXC ISA namespace contains decoders for these
+instruction views:
 
 | Family | Decoder fields |
 | --- | --- |
@@ -18,10 +18,11 @@ these physical fields:
 | Scalar ALU | 0, 1 |
 | Other | DMA, immediates, vector scalar, vector store |
 
-This is an inventory of decoder entry points, not a claim that every field
-accepts the same operations. Sequencing, scalar memory, and predicates may
-be subfields of these decoders or handled elsewhere; they need their own
-bit-level accounting.
+This is an inventory of decoder entry points, not a count of independent
+physical slots: DMA and scalar ALU 0 inspect overlapping bundle bits. The
+fields do not necessarily accept the same operations. Sequencing, scalar
+memory, and predicates may be subfields of these decoders or handled
+elsewhere; they need their own bit-level accounting.
 
 The 22-kernel campaign supplies working contexts for vector ALU, loads,
 extended operations, result pops, stores, scalar control, and DMA. Its
@@ -78,3 +79,6 @@ No additional TPU capture is needed to begin field mapping: the existing
 executables, assembly dumps, and local libtpu contain the initial evidence.
 The next useful scan target is a field with a complete seed context and
 verified bit map, not another range of VALU0 values.
+
+The runnable bounded survey across the other decoder signatures is described
+in [OTHER_SLOT_SCAN.md](OTHER_SLOT_SCAN.md).
