@@ -1,4 +1,6 @@
-# First VALU0 batch: TPU v5 lite, libtpu 0.0.50
+# VALU0 scan observations: TPU v5 lite, libtpu 0.0.50
+
+## First batch (`diagnostics.tgz`)
 
 The first invocation completed eight candidates on one TPU v5 lite device.
 All eight reached readback and exited normally. The known-good x+1 executable
@@ -38,6 +40,40 @@ and canaries continue to work. It does not yet identify an undocumented
 opcode or map the whole ISA. A successful result can also arise from an
 operation whose semantics need different inputs to distinguish it.
 
+## Second batch (`diagnostics-2.tgz`)
+
+The resumed run reached 16 completed candidates overall. Across both runs,
+18 of 18 canaries returned `x + 1`; there were no timeouts or incomplete
+starts. The second archive contains the same manifest as the first. Its 16
+attempted images match the manifest hashes, code hashes, Riegeli record
+hashes, and expected single-field edits. All 33 returned result vectors and
+all 68 logs match their recorded hashes.
+
+| Opcode | Name in local libtpu 0.0.51 decoder | Observation |
+|---|---|---|
+| `0x00` | `vector_floor` | `x` for this integer-valued input |
+| `0x01` | `unpack_bf16_sublanes_0_3` | 128 zeros with this input/layout |
+| `0x02` | No matching operation for this complete encoding | TPU execution error at readback; next canary passed |
+| `0x03` | `vector_integer_add` | raw bits `bits(1.0) + bits(x)` modulo 2³² |
+| `0x04` | `vector_integer_subtract` | raw bits `bits(1.0) - bits(x)` modulo 2³² |
+| `0x05` | `vector_integer_multiply` | 128 zeros for these bit patterns |
+| `0x06` | `vector_bitwise_and` | raw bits `bits(1.0) & bits(x)` |
+| `0x07` | `vector_bitwise_or` | raw bits `bits(1.0) | bits(x)` |
+
+The raw 32-bit outputs for `0x03` through `0x07` match the corresponding
+integer or bitwise expressions for **all 128 elements**. The test still reads
+the destination as float32: e.g. integer-add result `0x7f800000` appears as
+`inf`, and some bit patterns appear as `nan`. These values are expected under
+bit reinterpretation; they are not by themselves signs of arithmetic failure.
+
+For `0x02`, JAX reported `RuntimeUnexpectedCoreHalt` / `UserFatal` while
+reading the result. The report names `TensorCoreSequencer:1:0xa3`, but it does
+not identify the precise cause or prove that `0x02` is an undocumented
+instruction. The local 0.0.51 decoder has no matching operation for this
+complete encoded instruction. Its direct x+1 canary then succeeded, as did
+the remaining candidates and canaries. This is one observed failure of this
+particular encoding on libtpu 0.0.50.
+
 ## Next invocation
 
 Run the same scanner command again in the same extracted scan directory:
@@ -46,7 +82,7 @@ Run the same scanner command again in the same extracted scan directory:
 python3 run_vf_alu_scan_on_tpu.py
 ```
 
-It resumes from the journal and tests `0x00` through `0x07`, eight new
+It resumes from the journal and tests `0x08` and `0x10` through `0x16`, eight new
 values, with a canary after each. Send the refreshed
 `vf_alu0_scan_results/diagnostics.tgz` afterward. If the runner stops after
 an abnormal case, preserve that archive before changing anything.

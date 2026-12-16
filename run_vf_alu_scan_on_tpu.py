@@ -40,6 +40,14 @@ BUNDLE_SIZE = 64
 # Device observations use libtpu 0.0.50; names are annotations, not proof of
 # complete semantics in the fixed x+1 program.
 KNOWN_OPCODE_NAMES = {
+    0x00: "vector_floor",
+    0x01: "unpack_bf16_sublanes_0_3",
+    0x02: "no decoder match for fixed encoding",
+    0x03: "vector_integer_add",
+    0x04: "vector_integer_subtract",
+    0x05: "vector_integer_multiply",
+    0x06: "vector_bitwise_and",
+    0x07: "vector_bitwise_or",
     0x09: "vector_logical_shift_left",
     0x0a: "vector_logical_shift_right",
     0x0b: "vector_arithmetic_shift_right",
