@@ -7,6 +7,7 @@ __pycache__/
 vf_alu0_scan_*/
 vf_alu0_scan_results/
 bundle_campaign_results/
+bundle_campaign_reanalysis*/
 diagnostics.tgz
 diagnostics.tgz.tmp
 *.npy

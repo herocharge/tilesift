@@ -54,3 +54,18 @@ that a specific instruction was reached at runtime. Active VALU slot counts
 are decoded from 64 byte images only when they match the known libtpu 0.0.50
 bundle layout. A family that does not appear remains explicitly unobserved.
 This corpus does not enumerate every valid configuration of each slot.
+`vector_result` includes EUP, cross-lane, and matrix result pops; the report
+separates their `erf`, `trf`, and `mrf` operand sources. `vector_mask` is
+classified from writes to `vm` registers.
+
+To rebuild the family classification and visualization from a saved archive
+without running a TPU or importing JAX:
+
+```bash
+python3 reanalyze_bundle_campaign.py \
+  --archive /path/to/diagnostics.tgz \
+  --output ../tilesift_reanalysis
+```
+
+Open `../tilesift_reanalysis/results/index.html`. The original report is
+preserved as `archived_summary.json` beside the revised report.

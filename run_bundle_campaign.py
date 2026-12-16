@@ -34,8 +34,8 @@ EVENT_PREFIX = "BUNDLE_CAMPAIGN_EVENT "
 ASSEMBLY_RE = re.compile(r"^[0-9]+:0x[0-9a-f]+\s+:\s+\{(.*)\}")
 SLOT_FAMILIES = (
     "immediates", "scalar_alu", "scalar_memory", "sequencer", "predicate",
-    "vector_alu", "vector_load", "vector_store", "vector_scalar_sync",
-    "dma", "vector_extended", "matrix_extended", "matrix_result", "vector_other",
+    "vector_alu", "vector_mask", "vector_load", "vector_store", "vector_scalar_sync",
+    "dma", "vector_extended", "vector_result", "vector_other",
 )
 
 
@@ -252,12 +252,12 @@ def classify_mnemonic(mnemonic):
     if mnemonic == "vld": return "vector_load"
     if mnemonic == "vst": return "vector_store"
     if mnemonic == "dma": return "dma"
-    if mnemonic.startswith(("vmatres", "vpop")): return "matrix_result"
-    if mnemonic.startswith(("vmat", "vlatch", "vpush")):
-        return "matrix_extended"
-    if mnemonic.startswith(("vtranspose", "vexp", "vlog", "vtanh", "vrsqrt")):
+    if mnemonic.startswith(("vmatres", "vpop")): return "vector_result"
+    if mnemonic.startswith(("vmat", "vlatch", "vtranspose", "vxpose",
+                            "vperm", "vsetperm", "vbcast")):
         return "vector_extended"
-    if mnemonic.startswith(("vsync", "vwait", "vsetiar", "vsettm", "vsetrngseed")):
+    if mnemonic.startswith(("vsync", "vwait", "vsetiar", "vsettm",
+                            "vsetrngseed", "vpush")):
         return "vector_scalar_sync"
     if mnemonic in ("vtrace", "vnop", "vdelay", "vrng"):
         return "vector_other"
@@ -269,7 +269,10 @@ def assembly_inventory(dump_dir):
     candidates = []
     counts = Counter()
     families = Counter()
+    result_sources = Counter()
+    matrix_mnemonics = Counter()
     max_vector_ops = 0
+    max_parallel = Counter()
     dump_file_count = sum(1 for p in dump_dir.rglob("*") if p.is_file()) if dump_dir.exists() else 0
     for path in sorted(dump_dir.rglob("*assembly.txt")) if dump_dir.exists() else []:
         if not path.is_file() or path.stat().st_size > 20_000_000:
@@ -282,23 +285,39 @@ def assembly_inventory(dump_dir):
                     continue
                 bundle_lines += 1
                 vector_ops = 0
+                bundle_families = Counter()
                 for item in match.group(1).split(";"):
+                    destination = item.split("=", 1)[0].strip()
                     rhs = item.split("=", 1)[-1].strip()
                     token = re.match(r"([a-z][a-z0-9_.]*)", rhs)
                     if not token:
                         continue
                     mnemonic = token.group(1).split(".", 1)[0]
                     counts[mnemonic] += 1
-                    family = classify_mnemonic(mnemonic)
+                    if mnemonic.startswith(("vmat", "vlatch")):
+                        matrix_mnemonics[mnemonic] += 1
+                    if mnemonic == "vpop":
+                        source = re.search(r"\((erf|mrf[0-9]+|trf[0-9]+)\)", rhs)
+                        result_sources[source.group(1) if source else "unknown"] += 1
+                    family = ("vector_mask" if re.fullmatch(r"vm[0-9]+", destination)
+                              else "vector_extended" if re.fullmatch(r"\(trf[0-9]+\)", destination)
+                              else classify_mnemonic(mnemonic))
                     if family:
                         families[family] += 1
+                        bundle_families[family] += 1
                         if family == "vector_alu": vector_ops += 1
                 max_vector_ops = max(max_vector_ops, vector_ops)
+                for family, count in bundle_families.items():
+                    max_parallel[family] = max(max_parallel[family], count)
         candidates.append({"path": str(path), "bytes": path.stat().st_size,
                            "sha256": sha256(path.read_bytes()), "bundle_lines": bundle_lines})
     return {"dump_file_count": dump_file_count,
             "assembly_files": candidates, "mnemonic_counts": dict(counts),
-            "family_counts": dict(families), "max_vector_ops_in_bundle": max_vector_ops}
+            "family_counts": dict(families),
+            "result_source_counts": dict(result_sources),
+            "matrix_mnemonic_counts": dict(matrix_mnemonics),
+            "max_parallel_family_ops": dict(max_parallel),
+            "max_vector_ops_in_bundle": max_vector_ops}
 
 
 def code_slot_inventory(wrapper_path):
@@ -315,7 +334,7 @@ def code_slot_inventory(wrapper_path):
     if len(payloads) != 1:
         return {"status": "unexpected_pickle_payloads", "count": len(payloads)}
     payload = payloads[0]
-    images = []
+    runs = []
     position = 0
     while position + 64 <= len(payload):
         if payload[position + 63] != 0x55:
@@ -324,22 +343,35 @@ def code_slot_inventory(wrapper_path):
         end = position
         while end + 64 <= len(payload) and payload[end + 63] == 0x55:
             end += 64
-        if end - position >= 32 * 64:
-            counts = [Counter() for _ in range(4)]
-            for offset in range(position, end, 64):
-                bits = int.from_bytes(payload[offset:offset + 64], "little")
-                for slot in range(4):
-                    predicate = (bits >> (306 - 34 * slot)) & 15
-                    if predicate != 15:
-                        opcode = (bits >> (299 - 34 * slot)) & 127
-                        counts[slot][opcode] += 1
-            images.append({"payload_offset": position, "bundle_count": (end - position) // 64,
-                           "sha256": sha256(payload[position:end]),
-                           "valu_slot_active_bundles": [sum(c.values()) for c in counts],
-                           "valu_slot_opcode_counts": [dict(sorted(c.items())) for c in counts]})
+        runs.append((position, end))
         position = end
+    # The captured executable can split a long image into Riegeli chunks with
+    # a 24-byte record boundary. Keep a short final chunk only when it follows
+    # a validated long run at exactly that boundary.
+    starts = {start: end for start, end in runs}
+    anchor = next(((start, end) for start, end in runs if end - start >= 32 * 64), None)
+    chain = []
+    if anchor:
+        chain.append(anchor)
+        while chain[-1][1] + 24 in starts:
+            start = chain[-1][1] + 24
+            chain.append((start, starts[start]))
+    images = []
+    for start, end in chain:
+        counts = [Counter() for _ in range(4)]
+        for offset in range(start, end, 64):
+            bits = int.from_bytes(payload[offset:offset + 64], "little")
+            for slot in range(4):
+                predicate = (bits >> (306 - 34 * slot)) & 15
+                if predicate != 15:
+                    opcode = (bits >> (299 - 34 * slot)) & 127
+                    counts[slot][opcode] += 1
+        images.append({"payload_offset": start, "bundle_count": (end - start) // 64,
+                       "sha256": sha256(payload[start:end]),
+                       "valu_slot_active_bundles": [sum(c.values()) for c in counts],
+                       "valu_slot_opcode_counts": [dict(sorted(c.items())) for c in counts]})
     return {"status": "matched" if images else "no_known_64_byte_image",
-            "format_basis": "libtpu 0.0.50: 64-byte bundles, terminal byte 0x55, VALU predicate 15 means inactive",
+            "format_basis": "libtpu 0.0.50: 64-byte bundles, terminal byte 0x55, 24-byte chunk gaps, VALU predicate 15 means inactive",
             "images": images}
 
 
@@ -455,10 +487,17 @@ def summarize(rows, stopped_reason):
     cases = {r["case_id"]: r for r in attempts if r["role"] == "case"}
     canaries = [r for r in attempts if r["role"] == "canary"]
     coverage = Counter()
+    result_sources = Counter()
+    matrix_mnemonics = Counter()
+    max_parallel = Counter()
     valu_slots = [0, 0, 0, 0]
     for row in cases.values():
         if row.get("assembly"):
             coverage.update(row["assembly"]["family_counts"])
+            result_sources.update(row["assembly"].get("result_source_counts", {}))
+            matrix_mnemonics.update(row["assembly"].get("matrix_mnemonic_counts", {}))
+            for family, count in row["assembly"].get("max_parallel_family_ops", {}).items():
+                max_parallel[family] = max(max_parallel[family], count)
         for image in (row.get("code_slots") or {}).get("images", []):
             for slot, count in enumerate(image["valu_slot_active_bundles"]):
                 valu_slots[slot] += count
@@ -466,6 +505,9 @@ def summarize(rows, stopped_reason):
             "total_cases": len(CASES), "cases": cases, "canaries": canaries,
             "outcome_counts": dict(Counter(r["outcome"] for r in cases.values())),
             "family_counts": dict(coverage),
+            "result_source_counts": dict(result_sources),
+            "matrix_mnemonic_counts": dict(matrix_mnemonics),
+            "max_parallel_family_ops": dict(max_parallel),
             "valu_slot_active_bundles": valu_slots,
             "unobserved_families": [f for f in SLOT_FAMILIES if coverage[f] == 0],
             "recovered_attempts": [r["attempt_id"] for r in attempts if r.get("recovered_from_logs")],
@@ -479,10 +521,18 @@ def render_html(summary):
               "reference_mismatch": "#e7aa47", "error": "#e28d5f",
               "timeout": "#e05b68", "process_exit": "#a582d2",
               "untested": "#d6dce2"}
-    family_rows = "".join(f"<tr><td>{html.escape(f)}</td><td>{summary['family_counts'].get(f, 0)}</td></tr>"
+    family_rows = "".join(f"<tr><td>{html.escape(f)}</td><td>{summary['family_counts'].get(f, 0)}</td>"
+                          f"<td>{summary['max_parallel_family_ops'].get(f, 0)}</td></tr>"
                           for f in SLOT_FAMILIES)
     slot_rows = "".join(f"<tr><td>VALU{slot}</td><td>{count}</td></tr>"
                         for slot, count in enumerate(summary["valu_slot_active_bundles"]))
+    source_rows = "".join(f"<tr><td>{html.escape(name)}</td><td>{count}</td></tr>"
+                          for name, count in sorted(summary["result_source_counts"].items()))
+    matrix_rows = "".join(f"<tr><td>{html.escape(name)}</td><td>{count}</td></tr>"
+                          for name, count in sorted(summary["matrix_mnemonic_counts"].items()))
+    reanalysis = ("<p>Reclassified from the saved diagnostics archive; the original report"
+                  " is preserved as <code>archived_summary.json</code>.</p>"
+                  if summary.get("reanalysis") else "")
     case_rows = []
     for case in CASES:
         row = summary["cases"].get(case.case_id)
@@ -505,14 +555,23 @@ def render_html(summary):
             "<p>Each row is an ordinary compiler-generated JAX kernel. Assembly counts are"
             " observed mnemonic evidence, including any runtime loader code; they do not"
             " prove every physical slot instance or every encoding was exercised.</p>"
+            f"{reanalysis}"
             f"<p>{summary['completed_cases']} of {summary['total_cases']} kernels completed; "
             f"{len(summary['canaries'])} canaries recorded. "
             f"Stop reason: {html.escape(str(summary['stopped_reason']))}.</p>"
-            "<h2>Observed bundle families</h2><table><tr><th>Family</th><th>Assembly occurrences</th></tr>"
+            "<h2>Observed bundle families</h2><p>Maximum parallel is the largest number"
+            " of operations from one classified family in a single bundle in this corpus.</p>"
+            "<table><tr><th>Family</th><th>Assembly occurrences</th>"
+            "<th>Maximum parallel</th></tr>"
             f"{family_rows}</table><h2>Observed vector ALU slots</h2>"
             "<p>Counts come from compiler-emitted 64-byte images when their layout matches the"
             " captured libtpu 0.0.50 format.</p>"
             f"<table><tr><th>Slot</th><th>Active bundles</th></tr>{slot_rows}</table>"
+            "<h2>Vector result sources</h2><p>The same result slot reads EUP,"
+            " cross-lane, and MXU queues; the source is taken from each vpop operand.</p>"
+            f"<table><tr><th>Source</th><th>Pops</th></tr>{source_rows}</table>"
+            "<h2>Matrix control operations</h2>"
+            f"<table><tr><th>Mnemonic</th><th>Occurrences</th></tr>{matrix_rows}</table>"
             "<h2>Kernel corpus</h2><table><tr><th>Kernel</th><th>Status</th>"
             f"<th>Purpose</th><th>Assembly files</th><th>Logs</th></tr>{''.join(case_rows)}</table>"
             "<p>See summary.json, journal.jsonl, and diagnostics.tgz for exact output hashes,"
@@ -530,7 +589,8 @@ def archive_reports(results_dir):
     temporary = results_dir / "diagnostics.tgz.tmp"
     destination = results_dir / "diagnostics.tgz"
     with tarfile.open(temporary, "w:gz") as archive:
-        for name in ("run_bundle_campaign.py", "bundle_campaign_kernels.py", "BUNDLE_CAMPAIGN.md"):
+        for name in ("run_bundle_campaign.py", "bundle_campaign_kernels.py",
+                     "reanalyze_bundle_campaign.py", "BUNDLE_CAMPAIGN.md"):
             path = ROOT / name
             if path.is_file(): archive.add(path, arcname=f"source/{name}", recursive=False)
         for name in ("run_info.json", "journal.jsonl", "summary.json", "index.html"):
@@ -558,7 +618,9 @@ def parent(args):
                "expected_families": c.expected_families} for c in CASES]
     if info_path.exists():
         info = json.loads(info_path.read_text())
-        if info["case_roster"] != roster: raise ValueError("existing results use a different case roster")
+        identity = lambda items: [(item["case_id"], item["purpose"]) for item in items]
+        if identity(info["case_roster"]) != identity(roster):
+            raise ValueError("existing results use a different case roster")
     else:
         info = {"started_utc": utc_now(), "host": platform.platform(),
                 "python": platform.python_version(), "case_roster": roster,
