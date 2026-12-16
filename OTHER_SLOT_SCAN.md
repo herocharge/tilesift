@@ -29,13 +29,14 @@ families represented by these seeds, not an exhaustive ISA census.
 
 ## On the TPU VM
 
-Run from the TileSift checkout that has the existing
-`bundle_campaign_results` directory nearby:
+Run from the TileSift checkout. Use the campaign diagnostics archive that
+produced the 22 results; the prepare step extracts it temporarily and keeps
+the generated executables outside Git:
 
 ```sh
 git pull
 python3 prepare_other_slots.py \
-  --results ./bundle_campaign_results \
+  --archive /content/diagnostics-5.tgz \
   --output ../tilesift_other_slot_scan
 python3 run_other_slots_on_tpu.py \
   --scan-dir ../tilesift_other_slot_scan \
@@ -46,6 +47,12 @@ python3 run_other_slots_on_tpu.py \
   --timeout 300 \
   --continue-after-timeout
 ```
+
+The archive path is an example. If it is elsewhere on the VM, use its actual
+path. If the unpacked campaign results are still present, replace `--archive`
+with `--results /path/to/campaign/results` (the directory containing
+`summary.json`, or its parent). Preparation now checks this location before
+creating the output directory and reports a missing source directly.
 
 The default runs every remaining candidate. Restart the last command to
 resume. `--fields valu1,vload0` or `--max-cases N` can narrow a run. The

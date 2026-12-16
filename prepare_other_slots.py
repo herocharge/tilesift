@@ -13,8 +13,10 @@ import json
 import pickletools
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
+from reanalyze_bundle_campaign import extract_results
 from riegeli_highwayhash import highwayhash64, verify_chunk
 
 
@@ -160,15 +162,7 @@ def corpus_signatures(results, summary, bits):
     return dict(sorted(counts.items()))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--results", type=Path, required=True,
-                        help="existing 22-kernel campaign results directory")
-    parser.add_argument("--output", type=Path, required=True,
-                        help="new or empty directory for generated artifacts")
-    args = parser.parse_args()
-    results = args.results.resolve()
-    output = args.output.resolve()
+def prepare(results, output):
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"output is not empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
@@ -255,6 +249,37 @@ def main():
     print(json.dumps({"output": str(output), "fields": len(entries),
                       "candidates": len(cases),
                       "per_field": {entry["field_id"]: entry["values_generated"] for entry in entries}}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--results", type=Path,
+                        help="existing 22-kernel campaign results directory")
+    source.add_argument("--archive", type=Path,
+                        help="existing bundle-campaign diagnostics.tgz containing results/")
+    parser.add_argument("--output", type=Path, required=True,
+                        help="new or empty directory for generated artifacts")
+    args = parser.parse_args()
+    output = args.output.resolve()
+    if args.archive:
+        archive = args.archive.resolve()
+        if not archive.is_file():
+            parser.error(f"archive does not exist: {archive}")
+        with tempfile.TemporaryDirectory(prefix="tilesift_campaign_source_") as directory:
+            extracted = Path(directory)
+            extract_results(archive, extracted)
+            prepare(extracted / "results", output)
+    else:
+        results = args.results.resolve()
+        if not (results / "summary.json").is_file():
+            nested = results / "results"
+            if (nested / "summary.json").is_file():
+                results = nested
+            else:
+                parser.error(f"no campaign summary.json at {results}; pass the actual results directory "
+                             "or use --archive /path/to/diagnostics-5.tgz")
+        prepare(results, output)
 
 
 if __name__ == "__main__":
