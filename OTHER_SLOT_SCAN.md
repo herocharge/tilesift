@@ -1,8 +1,9 @@
 # TileSift other-slot campaign
 
 This campaign tests bit patterns in the VXC 64-byte bundles emitted by JAX
-0.11.2 and libtpu 0.0.50. Preparation uses only the existing 22-kernel
-campaign files. It does not need a new TPU capture.
+0.11.2 and libtpu 0.0.50. On a fresh TPU VM, `bootstrap_other_slots.py`
+compiles just the three required JAX seeds, captures their final assembly,
+and prepares the variants. No earlier campaign files are needed.
 
 The generator uses three compiler programs with a live target bundle:
 
@@ -29,15 +30,11 @@ families represented by these seeds, not an exhaustive ISA census.
 
 ## On the TPU VM
 
-Run from the TileSift checkout. Use the campaign diagnostics archive that
-produced the 22 results; the prepare step extracts it temporarily and keeps
-the generated executables outside Git:
+From a fresh TileSift checkout on a TPU VM with JAX 0.11.2 and libtpu 0.0.50:
 
 ```sh
 git pull
-python3 prepare_other_slots.py \
-  --archive /content/diagnostics-5.tgz \
-  --output ../tilesift_other_slot_scan
+python3 bootstrap_other_slots.py --timeout 300
 python3 run_other_slots_on_tpu.py \
   --scan-dir ../tilesift_other_slot_scan \
   --validate-only
@@ -48,11 +45,19 @@ python3 run_other_slots_on_tpu.py \
   --continue-after-timeout
 ```
 
-The archive path is an example. If it is elsewhere on the VM, use its actual
-path. If the unpacked campaign results are still present, replace `--archive`
-with `--results /path/to/campaign/results` (the directory containing
-`summary.json`, or its parent). Preparation now checks this location before
-creating the output directory and reports a missing source directly.
+Bootstrap stores the three captured seeds and dumps in
+`../tilesift_other_slot_seed_capture`, then generates and validates the 809
+variants in `../tilesift_other_slot_scan`. It is resumable: rerun the same
+bootstrap command if capture is interrupted. If a seed or canary fails, it
+stops and leaves `../tilesift_other_slot_seed_capture/diagnostics.tgz` for
+diagnosis. Only run the second command after bootstrap reports 809 validated
+artifacts.
+
+If prior campaign files are available, `prepare_other_slots.py` also accepts
+`--results /path/to/campaign/results` or
+`--archive /path/to/diagnostics-5.tgz` with `--output` set to a new scan
+directory. The archive path must exist on the TPU VM. Generated data stays
+outside Git.
 
 The default runs every remaining candidate. Restart the last command to
 resume. `--fields valu1,vload0` or `--max-cases N` can narrow a run. The
@@ -67,7 +72,9 @@ Open `../tilesift_other_slot_results/index.html` while the run proceeds. It
 refreshes every 30 seconds. A tile color is the **observed outcome**; a solid
 border means the raw bit pattern appeared somewhere in the compiler corpus,
 including idle slots, and a dashed border means it was absent. The border
-does not establish whether the pattern is a valid instruction.
+does not establish whether the pattern is a valid instruction. On the fresh
+bootstrap path, that corpus contains three seed programs; the optional old
+campaign path can include all 22.
 
 The output directory retains `journal.jsonl`, `summary.json`, each process's
 stdout/stderr, saved output arrays, and `diagnostics.tgz`. The archive is

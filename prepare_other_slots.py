@@ -162,7 +162,7 @@ def corpus_signatures(results, summary, bits):
     return dict(sorted(counts.items()))
 
 
-def prepare(results, output):
+def prepare(results, output, *, report=True):
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"output is not empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
@@ -246,9 +246,10 @@ def prepare(results, output):
                 "fields": entries,
                 "candidate_order": [case["case_id"] for case in cases], "cases": cases}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(json.dumps({"output": str(output), "fields": len(entries),
-                      "candidates": len(cases),
-                      "per_field": {entry["field_id"]: entry["values_generated"] for entry in entries}}))
+    if report:
+        print(json.dumps({"output": str(output), "fields": len(entries),
+                          "candidates": len(cases),
+                          "per_field": {entry["field_id"]: entry["values_generated"] for entry in entries}}))
 
 
 def main():

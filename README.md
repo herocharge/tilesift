@@ -20,7 +20,8 @@ and interpretation are in [VF_ALU_SCAN.md](VF_ALU_SCAN.md).
 first verified result-slot selectors. [GAP_SCAN.md](GAP_SCAN.md) retains the
 optional VALU0 follow-up protocol.
 [OTHER_SLOT_SCAN.md](OTHER_SLOT_SCAN.md) gives the 14-signature, 809-candidate
-campaign across the other instruction families and its run command.
+campaign across the other instruction families. Its bootstrap command
+captures the three required seeds on a fresh TPU VM.
 
 The generated scan data and TPU results are deliberately outside Git. The
 repository contains source code only. The known reference program was built
