@@ -153,17 +153,12 @@ scan. A resumed broad scan would begin at `0x4a`.
 
 ## Next experiment
 
-The 45-second process timeout during readback and long run of errors warrant
-reviewing the remaining fixed encodings before another broad run. For further ISA coverage,
-use a known-good seed for VALU3's special operations or for the matrix
-extended/result slots; those cannot be characterized by this VALU0 x+1 seed.
+The next direct encoding test is the unattempted `0x4a–0x5f` range. The
+compiler-generated bundle campaign supplied a fresh, verified x+1 seed with
+the same code image and a shifted serialized wrapper. The generator now
+locates that image and its integrity record instead of assuming fixed wrapper
+offsets. See [GAP_SCAN.md](GAP_SCAN.md) for the one-run TPU command. A passing
+canary allows the runner to continue after an individual candidate timeout.
 
-To resume the existing scan after updating the runner, use:
-
-```sh
-python3 run_vf_alu_scan_on_tpu.py
-```
-
-The runner again checks a canary after each candidate and stops after a
-timeout or failed canary. Preserve the refreshed
-`vf_alu0_scan_results/diagnostics.tgz` if it stops.
+This is still a VALU0 test with fixed x+1 operands. Other slots and operand
+contexts need their own field-checked seeds.

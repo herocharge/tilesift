@@ -2,7 +2,7 @@
 """Run a bounded Viperfish VALU0 scan and preserve evidence after each case.
 
 Default: eight candidates, each in a fresh process, with a known-good canary
-between candidates. Stop after a timeout or failed canary. Resume by rerunning.
+between candidates. Select a range with --opcodes. Resume by rerunning.
 The report archive contains the manifest, journal, logs, and unusual images.
 """
 
@@ -117,7 +117,7 @@ def read_payload(wrapper):
 def load_manifest():
     data = MANIFEST.read_bytes()
     manifest = json.loads(data)
-    if manifest.get("format_version") != 1 or manifest.get("opcode_bit") != 299:
+    if manifest.get("format_version") not in (1, 2) or manifest.get("opcode_bit") != 299:
         raise ValueError("unexpected scan manifest format")
     if len(manifest["cases"]) != 128 or len({c["opcode"] for c in manifest["cases"]}) != 128:
         raise ValueError("expected 128 unique opcode artifacts")
@@ -126,6 +126,26 @@ def load_manifest():
     if any(case["case_id"] != f"op_{case['opcode']:02x}" for case in manifest["cases"]):
         raise ValueError("case IDs differ from opcode values")
     return manifest, sha256(data)
+
+
+def parse_opcode_selection(spec):
+    if not spec:
+        return None
+    selected = set()
+    for part in spec.split(","):
+        part = part.strip().lower()
+        pieces = part.split("-", 1)
+        try:
+            first = int(pieces[0], 0)
+            last = int(pieces[1], 0) if len(pieces) == 2 else first
+        except ValueError as exc:
+            raise ValueError(f"invalid opcode selection: {part!r}") from exc
+        if not 0 <= first <= last <= 127:
+            raise ValueError(f"opcode selection outside 0..127: {part!r}")
+        selected.update(range(first, last + 1))
+    if not selected:
+        raise ValueError("opcode selection is empty")
+    return selected
 
 
 def check_artifacts(manifest):
@@ -139,7 +159,13 @@ def check_artifacts(manifest):
     baseline_case = next(case for case in manifest["cases"] if case["opcode"] == 12)
     if baseline_case["pickle_sha256"] != manifest["baseline_pickle_sha256"]:
         raise ValueError("baseline artifact and manifest disagree")
-    target = CODE_START + manifest["bundle_index"] * BUNDLE_SIZE
+    chunk_start = manifest.get("chunk_start", CHUNK_START)
+    chunk_end = manifest.get("chunk_end", 0x8856)
+    code_start = manifest.get("code_start", CODE_START)
+    code_end = manifest.get("code_end", CODE_END)
+    if not (0 <= chunk_start < code_start < code_end <= chunk_end):
+        raise ValueError("manifest has invalid image offsets")
+    target = code_start + manifest["bundle_index"] * BUNDLE_SIZE
     for case in manifest["cases"]:
         path = SCAN / case["artifact"]
         if path.parent != SCAN / "artifacts":
@@ -148,10 +174,10 @@ def check_artifacts(manifest):
         if sha256(wrapper) != case["pickle_sha256"]:
             raise ValueError(f"{case['case_id']} wrapper SHA-256 mismatch")
         raw = read_payload(wrapper)
-        check = verify_chunk(raw, CHUNK_START)
-        if check["end"] != 0x8856 or not check["header_valid"] or not check["data_valid"]:
+        check = verify_chunk(raw, chunk_start)
+        if check["end"] != chunk_end or not check["header_valid"] or not check["data_valid"]:
             raise ValueError(f"{case['case_id']} Riegeli checksum mismatch")
-        if sha256(raw[CODE_START:CODE_END]) != case["code_sha256"]:
+        if sha256(raw[code_start:code_end]) != case["code_sha256"]:
             raise ValueError(f"{case['case_id']} code SHA-256 mismatch")
         bundle = raw[target:target + BUNDLE_SIZE]
         if bundle.hex() != case["bundle_hex"]:
@@ -544,6 +570,7 @@ def parent(args):
     if args.validate_only:
         print(json.dumps({"manifest_sha256": manifest_sha, **validated}))
         return
+    selected = parse_opcode_selection(args.opcodes)
     output_dir = Path(args.output_dir).resolve() if args.output_dir else SCAN.parent / "vf_alu0_scan_results"
     output_dir.mkdir(parents=True, exist_ok=True)
     run_info_path = output_dir / "run_info.json"
@@ -554,7 +581,9 @@ def parent(args):
     else:
         run_info = {"manifest_sha256": manifest_sha, "started_utc": utc_now(),
                     "host": platform.platform(), "python": platform.python_version(),
-                    "artifact_validation": validated}
+                    "artifact_validation": validated,
+                    "selected_opcodes": sorted(selected) if selected is not None else None,
+                    "continue_after_timeout": args.continue_after_timeout}
         run_info_path.write_text(json.dumps(run_info, indent=2) + "\n")
     journal = output_dir / "journal.jsonl"
     recovered = recover_orphan_attempts(output_dir, journal)
@@ -565,7 +594,7 @@ def parent(args):
                     if row.get("kind") == "attempt" and row.get("role") == "candidate"}
     ordered = {case["opcode"]: case for case in manifest["cases"]}
     pending = [ordered[opcode] for opcode in manifest["candidate_order"]
-               if opcode not in already_done][:args.max_cases]
+               if opcode not in already_done and (selected is None or opcode in selected)][:args.max_cases]
     if not pending:
         summary = write_reports(output_dir, manifest, journal_rows)
         archive_reports(output_dir, summary)
@@ -593,7 +622,9 @@ def parent(args):
                 if recovery["outcome"] != "x_plus_one":
                     stop_reason = f"canary_failed_after_{case['case_id']}"
                     break
-                if row["outcome"] in ("timeout", "process_exit", "interrupted"):
+                if (row["outcome"] == "interrupted" or
+                        (row["outcome"] in ("timeout", "process_exit")
+                         and not args.continue_after_timeout)):
                     stop_reason = f"stopped_after_{row['outcome']}_{case['case_id']}"
                     break
     except KeyboardInterrupt:
@@ -619,8 +650,12 @@ def main():
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument("--max-cases", type=int, default=8,
                         help="maximum new candidates this invocation (default: 8)")
+    parser.add_argument("--opcodes", type=str,
+                        help="comma-separated opcode values or inclusive ranges, e.g. 0x4a-0x5f")
     parser.add_argument("--timeout", type=int, default=45,
                         help="seconds allowed for each child process (default: 45)")
+    parser.add_argument("--continue-after-timeout", action="store_true",
+                        help="continue to the next value if a timed-out or exited candidate has a passing canary")
     parser.add_argument("--output-dir", type=str)
     args = parser.parse_args()
     if args.scan_dir:
@@ -631,8 +666,12 @@ def main():
     if args.child:
         child(args.child)
     else:
-        if not 1 <= args.max_cases <= 128 or not 5 <= args.timeout <= 300:
-            parser.error("max-cases must be 1..128 and timeout must be 5..300 seconds")
+        if not 1 <= args.max_cases <= 128 or not 5 <= args.timeout <= 3600:
+            parser.error("max-cases must be 1..128 and timeout must be 5..3600 seconds")
+        try:
+            parse_opcode_selection(args.opcodes)
+        except ValueError as exc:
+            parser.error(str(exc))
         parent(args)
 
 

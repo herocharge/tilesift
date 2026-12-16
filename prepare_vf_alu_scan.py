@@ -19,8 +19,6 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_SOURCE = ROOT.parent / "tpu_executable_capture_0.0.50"
 DEFAULT_OUTPUT = ROOT.parent / "vf_alu0_scan_0.0.50"
 SOURCE_CODE_SHA = "ffcb38499f75c9bc888c76bef3dbd2d1ab240a06eebaba23e7e4ec22436f7fb1"
-CHUNK_START, CHUNK_END = 0x155, 0x8856
-CODE_START, CODE_END = 0x216, 0x8816
 BUNDLE_INDEX, BUNDLE_SIZE = 0x100 + 0x96, 64
 OPCODE_BIT, OPCODE_WIDTH = 299, 7
 PREDICATE_BIT, PREDICATE_WIDTH = 306, 4
@@ -46,9 +44,36 @@ def read_payload(wrapper):
     return start, raw
 
 
-def checked_chunk(raw):
-    result = verify_chunk(raw, CHUNK_START)
-    if result["end"] != CHUNK_END or not result["header_valid"] or not result["data_valid"]:
+def locate_code_and_chunk(raw):
+    code_bytes = 536 * BUNDLE_SIZE
+    matches = []
+    for start in range(0, len(raw) - code_bytes + 1):
+        if raw[start + 63] != 0x55:
+            continue
+        if not all(raw[start + index * BUNDLE_SIZE + 63] == 0x55 for index in range(536)):
+            continue
+        if sha256(raw[start:start + code_bytes]) == SOURCE_CODE_SHA:
+            matches.append((start, start + code_bytes))
+    if len(matches) != 1:
+        raise ValueError(f"expected one exact 536-bundle x+1 image, found {len(matches)}")
+    code_start, code_end = matches[0]
+    chunks = []
+    for start in range(max(0, code_start - 512), code_start):
+        try:
+            check = verify_chunk(raw, start)
+        except ValueError:
+            continue
+        if (check["header_valid"] and check["data_valid"]
+                and check["end"] >= code_end):
+            chunks.append((start, check["end"]))
+    if len(chunks) != 1:
+        raise ValueError(f"expected one verified Riegeli chunk around x+1 code, found {len(chunks)}")
+    return code_start, code_end, *chunks[0]
+
+
+def checked_chunk(raw, chunk_start, chunk_end):
+    result = verify_chunk(raw, chunk_start)
+    if result["end"] != chunk_end or not result["header_valid"] or not result["data_valid"]:
         raise ValueError(f"Riegeli record failed validation: {result}")
     return result
 
@@ -65,10 +90,9 @@ def main():
     wrapper = (source / "executable.pkl").read_bytes()
     source_pickle_sha = sha256(wrapper)
     payload_pos, raw = read_payload(wrapper)
-    checked_chunk(raw)
-    if sha256(raw[CODE_START:CODE_END]) != SOURCE_CODE_SHA:
-        raise ValueError("baseline code SHA-256 differs from matched LLO capture")
-    bundle_start = CODE_START + BUNDLE_INDEX * BUNDLE_SIZE
+    code_start, code_end, chunk_start, chunk_end = locate_code_and_chunk(raw)
+    checked_chunk(raw, chunk_start, chunk_end)
+    bundle_start = code_start + BUNDLE_INDEX * BUNDLE_SIZE
     before = raw[bundle_start:bundle_start + BUNDLE_SIZE]
     number = int.from_bytes(before, "little")
     if len(before) != BUNDLE_SIZE or before[-1] != 0x55:
@@ -86,8 +110,8 @@ def main():
     artifacts.mkdir(exist_ok=True)
     (output / "trees.pkl").write_bytes((source / "trees.pkl").read_bytes())
     mask = ((1 << OPCODE_WIDTH) - 1) << OPCODE_BIT
-    allowed_hash_bytes = set(range(CHUNK_START, CHUNK_START + 8))
-    allowed_hash_bytes.update(range(CHUNK_START + 16, CHUNK_START + 24))
+    allowed_hash_bytes = set(range(chunk_start, chunk_start + 8))
+    allowed_hash_bytes.update(range(chunk_start + 16, chunk_start + 24))
     ordered = FIRST_VALUES + [value for value in range(128) if value not in FIRST_VALUES]
     cases = []
     for opcode in ordered:
@@ -100,11 +124,11 @@ def main():
             raise ValueError("mutation changed the predicate")
         modified = bytearray(raw)
         modified[bundle_start:bundle_start + BUNDLE_SIZE] = candidate
-        modified[CHUNK_START + 16:CHUNK_START + 24] = highwayhash64(
-            modified[CHUNK_START + 40:CHUNK_END]).to_bytes(8, "little")
-        modified[CHUNK_START:CHUNK_START + 8] = highwayhash64(
-            modified[CHUNK_START + 8:CHUNK_START + 40]).to_bytes(8, "little")
-        checked_chunk(modified)
+        modified[chunk_start + 16:chunk_start + 24] = highwayhash64(
+            modified[chunk_start + 40:chunk_end]).to_bytes(8, "little")
+        modified[chunk_start:chunk_start + 8] = highwayhash64(
+            modified[chunk_start + 8:chunk_start + 40]).to_bytes(8, "little")
+        checked_chunk(modified, chunk_start, chunk_end)
         changed_payload_bytes = {i for i, (a, b) in enumerate(zip(raw, modified)) if a != b}
         allowed = allowed_hash_bytes | set(range(bundle_start, bundle_start + BUNDLE_SIZE))
         if changed_payload_bytes - allowed:
@@ -119,19 +143,23 @@ def main():
             "case_id": f"op_{opcode:02x}",
             "artifact": f"artifacts/{filename}",
             "pickle_sha256": sha256(patched),
-            "code_sha256": sha256(modified[CODE_START:CODE_END]),
+            "code_sha256": sha256(modified[code_start:code_end]),
             "bundle_hex": candidate.hex(),
             "changed_bundle_bits": changed_bits,
             "changed_pickle_byte_offsets": sorted(payload_pos + i for i in changed_payload_bytes),
         })
     manifest = {
-        "format_version": 1,
+        "format_version": 2,
         "experiment": "Viperfish TensorCore VALU0 opcode sweep in the live x+1 vadd bundle",
         "scope": "one 7-bit VALU0 opcode field; all other instruction fields fixed",
         "libtpu_on_device": "0.0.50",
         "local_decoder_version": "0.0.51",
         "baseline_pickle_sha256": source_pickle_sha,
         "baseline_code_sha256": SOURCE_CODE_SHA,
+        "chunk_start": chunk_start,
+        "chunk_end": chunk_end,
+        "code_start": code_start,
+        "code_end": code_end,
         "baseline_artifact": "artifacts/op_0c.pkl",
         "trees_sha256": sha256((output / "trees.pkl").read_bytes()),
         "bundle_index": BUNDLE_INDEX,

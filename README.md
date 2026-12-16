@@ -16,6 +16,8 @@ The older, bounded VALU0 opcode experiment is also included. It starts from a
 working JAX x+1 executable, changes the live VALU0 opcode at bundle `1:0x96`,
 and records how each value behaves on the user's TPU. Its field map, runner,
 and interpretation are in [VF_ALU_SCAN.md](VF_ALU_SCAN.md).
+To test the next 22 unattempted VALU0 opcode values using the campaign's
+verified x+1 seed, follow [GAP_SCAN.md](GAP_SCAN.md).
 
 The generated scan data and TPU results are deliberately outside Git. The
 repository contains source code only. The known reference program was built
