@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.pkl
+*.so
+*.whl
+*.tgz
+vf_alu0_scan_*/
+vf_alu0_scan_results/
+tpu_executable_capture*/
+*.log
+

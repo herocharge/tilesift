@@ -1,0 +1,59 @@
+# TPU ISA explorer
+
+This repository contains a reproducible, bounded experiment for a **single
+Viperfish TensorCore vector ALU opcode field**. It starts from a working
+JAX x+1 executable, changes the live VALU0 opcode at bundle `1:0x96`, and
+records how each value behaves on the user's TPU. The detailed field map,
+runner behavior, and interpretation are in [VF_ALU_SCAN.md](VF_ALU_SCAN.md).
+
+The generated scan data and TPU results are deliberately outside Git. The
+repository contains source code only. The known reference program was built
+with JAX 0.11.2 and libtpu 0.0.50; the generator requires its exact machine
+code SHA-256 and verifies the instruction field before writing any variant.
+
+## Prepare
+
+On a TPU VM with JAX and libtpu, capture the x+1 program:
+
+```sh
+python3 capture_xplusone.py --output tpu_executable_capture_0.0.50
+```
+
+The capture records `executable.pkl` and `trees.pkl`. Prepare the candidate
+images on the VM or transfer those two files to another machine and run:
+
+```sh
+python3 prepare_vf_alu_scan.py \
+  --source tpu_executable_capture_0.0.50 \
+  --output vf_alu0_scan_0.0.50
+```
+
+Preparation uses only the Python standard library and the included
+`riegeli_highwayhash.py`. It verifies every generated executable and writes
+all 128 candidate images plus `manifest.json`.
+
+## Run
+
+On the TPU VM:
+
+```sh
+python3 run_vf_alu_scan_on_tpu.py --scan-dir vf_alu0_scan_0.0.50 --validate-only
+python3 run_vf_alu_scan_on_tpu.py --scan-dir vf_alu0_scan_0.0.50
+```
+
+The default runs eight new values, with a separate process and a known-good
+canary after each. Run it again to resume. Results appear in
+`vf_alu0_scan_results/`: open `index.html` for the live map, or share
+`diagnostics.tgz` to analyze an unexpected observation. The archive is
+refreshed after every trial and includes the manifest, exact attempted
+images, stdout/stderr, output bytes, software versions, and the last phase
+reached. `--max-cases` and `--timeout` set each invocation's limits.
+
+## Scope
+
+Each tile shows an **observed outcome for one VALU0 opcode value with the
+original vadd operands**. Valid instructions with different operand needs
+may fail in this context. This tool does not characterize the complete TPU
+ISA. New instruction families should be added as separate seed programs with
+their own observable outputs and field checks.
+

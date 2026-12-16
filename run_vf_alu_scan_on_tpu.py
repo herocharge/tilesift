@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Run a bounded Viperfish VALU0 scan and preserve evidence after each case.
+
+Default: eight candidates, each in a fresh process, with a known-good canary
+between candidates. Stop after a timeout or failed canary. Resume by rerunning.
+The report archive contains the manifest, journal, logs, and unusual images.
+"""
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import html
+import importlib.metadata
+import json
+import math
+import os
+import pickle
+import pickletools
+import platform
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import traceback
+from pathlib import Path
+
+from riegeli_highwayhash import verify_chunk
+
+
+ROOT = Path(__file__).resolve().parent
+SCAN = ROOT / "vf_alu0_scan_0.0.50"
+MANIFEST = SCAN / "manifest.json"
+EVENT_PREFIX = "VF_SCAN_EVENT "
+CHUNK_START = 0x155
+CODE_START, CODE_END = 0x216, 0x8816
+BUNDLE_SIZE = 64
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def emit(kind, **fields):
+    print(EVENT_PREFIX + json.dumps({"kind": kind, "utc": utc_now(),
+                                    "monotonic_ns": time.monotonic_ns(), **fields},
+                                    sort_keys=True), flush=True)
+
+
+def read_payload(wrapper):
+    found = [(arg, pos) for op, arg, pos in pickletools.genops(wrapper)
+             if op.name == "BINBYTES"]
+    if len(found) != 1:
+        raise ValueError("expected one BINBYTES payload")
+    raw, opcode_pos = found[0]
+    if wrapper[opcode_pos + 5:opcode_pos + 5 + len(raw)] != raw:
+        raise ValueError("pickle payload offset mismatch")
+    return raw
+
+
+def load_manifest():
+    data = MANIFEST.read_bytes()
+    manifest = json.loads(data)
+    if manifest.get("format_version") != 1 or manifest.get("opcode_bit") != 299:
+        raise ValueError("unexpected scan manifest format")
+    if len(manifest["cases"]) != 128 or len({c["opcode"] for c in manifest["cases"]}) != 128:
+        raise ValueError("expected 128 unique opcode artifacts")
+    if sorted(manifest["candidate_order"]) != list(range(128)):
+        raise ValueError("candidate order is not a 7-bit census")
+    if any(case["case_id"] != f"op_{case['opcode']:02x}" for case in manifest["cases"]):
+        raise ValueError("case IDs differ from opcode values")
+    return manifest, sha256(data)
+
+
+def check_artifacts(manifest):
+    trees = (SCAN / "trees.pkl").read_bytes()
+    if sha256(trees) != manifest["trees_sha256"]:
+        raise ValueError("trees.pkl SHA-256 mismatch")
+    baseline_bundle = bytes.fromhex(manifest["baseline_bundle_hex"])
+    if len(baseline_bundle) != BUNDLE_SIZE:
+        raise ValueError("baseline bundle size mismatch")
+    mask = ((1 << manifest["opcode_width"]) - 1) << manifest["opcode_bit"]
+    baseline_case = next(case for case in manifest["cases"] if case["opcode"] == 12)
+    if baseline_case["pickle_sha256"] != manifest["baseline_pickle_sha256"]:
+        raise ValueError("baseline artifact and manifest disagree")
+    target = CODE_START + manifest["bundle_index"] * BUNDLE_SIZE
+    for case in manifest["cases"]:
+        path = SCAN / case["artifact"]
+        if path.parent != SCAN / "artifacts":
+            raise ValueError("artifact path escapes the scan directory")
+        wrapper = path.read_bytes()
+        if sha256(wrapper) != case["pickle_sha256"]:
+            raise ValueError(f"{case['case_id']} wrapper SHA-256 mismatch")
+        raw = read_payload(wrapper)
+        check = verify_chunk(raw, CHUNK_START)
+        if check["end"] != 0x8856 or not check["header_valid"] or not check["data_valid"]:
+            raise ValueError(f"{case['case_id']} Riegeli checksum mismatch")
+        if sha256(raw[CODE_START:CODE_END]) != case["code_sha256"]:
+            raise ValueError(f"{case['case_id']} code SHA-256 mismatch")
+        bundle = raw[target:target + BUNDLE_SIZE]
+        if bundle.hex() != case["bundle_hex"]:
+            raise ValueError(f"{case['case_id']} bundle differs from manifest")
+        before = int.from_bytes(baseline_bundle, "little")
+        after = int.from_bytes(bundle, "little")
+        if (before & ~mask) != (after & ~mask):
+            raise ValueError(f"{case['case_id']} non-opcode bundle bits changed")
+        if ((after & mask) >> manifest["opcode_bit"]) != case["opcode"]:
+            raise ValueError(f"{case['case_id']} opcode field mismatch")
+    return {"status": "passed", "artifacts": len(manifest["cases"]),
+            "trees_sha256": manifest["trees_sha256"]}
+
+
+def child(case_id):
+    manifest, _ = load_manifest()
+    lookup = {case["case_id"]: case for case in manifest["cases"]}
+    if case_id not in lookup:
+        raise ValueError("unknown case ID")
+    case = lookup[case_id]
+    phase = "read_artifact"
+    try:
+        emit("phase_start", case_id=case_id, phase=phase)
+        wrapper = (SCAN / case["artifact"]).read_bytes()
+        if sha256(wrapper) != case["pickle_sha256"]:
+            raise ValueError("artifact SHA-256 mismatch")
+        emit("phase_done", case_id=case_id, phase=phase)
+
+        phase = "jax_import_and_device_init"
+        emit("phase_start", case_id=case_id, phase=phase)
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from jax.experimental import serialize_executable
+        devices = jax.devices()
+        if not any(getattr(d, "platform", None) == "tpu" for d in devices):
+            raise RuntimeError("No TPU device is visible to JAX")
+        x = jnp.arange(128, dtype=jnp.float32)
+        metadata = {
+            "jax_version": jax.__version__,
+            "libtpu_version": importlib.metadata.version("libtpu"),
+            "devices": [{"name": str(d), "kind": getattr(d, "device_kind", None),
+                         "platform": getattr(d, "platform", None)} for d in devices],
+            "python_version": platform.python_version(),
+        }
+        emit("device_metadata", case_id=case_id, **metadata)
+        emit("phase_done", case_id=case_id, phase=phase)
+
+        phase = "load_trees"
+        emit("phase_start", case_id=case_id, phase=phase)
+        with (SCAN / "trees.pkl").open("rb") as stream:
+            in_tree, out_tree = pickle.load(stream)
+        emit("phase_done", case_id=case_id, phase=phase)
+
+        phase = "deserialize_and_load"
+        emit("phase_start", case_id=case_id, phase=phase)
+        loaded = serialize_executable.deserialize_and_load(wrapper, in_tree, out_tree)
+        emit("phase_done", case_id=case_id, phase=phase)
+
+        phase = "execute_call"
+        emit("phase_start", case_id=case_id, phase=phase)
+        output = loaded(x)
+        emit("phase_done", case_id=case_id, phase=phase)
+
+        phase = "readback"
+        emit("phase_start", case_id=case_id, phase=phase)
+        actual = np.asarray(output)
+        expected = np.arange(128, dtype=np.float32) + 1.0
+        raw = actual.tobytes()
+        matches = actual.shape == expected.shape and np.array_equal(actual, expected)
+
+        def sample(value):
+            item = value.item() if hasattr(value, "item") else value
+            if isinstance(item, complex):
+                return {"real": sample(item.real), "imag": sample(item.imag)}
+            if isinstance(item, float) and not math.isfinite(item):
+                return str(item)
+            return item
+
+        details = {
+            "case_id": case_id,
+            "opcode": case["opcode"],
+            "outcome": "x_plus_one" if matches else "different_output",
+            "output_shape": list(actual.shape),
+            "output_dtype": str(actual.dtype),
+            "output_sha256": sha256(raw),
+            "output_base64": base64.b64encode(raw).decode("ascii"),
+            "first_eight": [sample(v) for v in actual.reshape(-1)[:8]],
+            "last_eight": [sample(v) for v in actual.reshape(-1)[-8:]],
+            "nonfinite_count": int(np.count_nonzero(~np.isfinite(actual)))
+            if np.issubdtype(actual.dtype, np.number) else None,
+        }
+        if actual.shape == expected.shape and np.issubdtype(actual.dtype, np.number):
+            details["matches_x"] = bool(np.array_equal(actual, expected - 1))
+            details["matches_x_plus_two"] = bool(np.array_equal(actual, expected + 1))
+            error = float(np.max(np.abs(actual - expected)))
+            details["max_abs_error_vs_x_plus_one"] = error if math.isfinite(error) else None
+        emit("phase_done", case_id=case_id, phase=phase)
+        emit("result", **details)
+    except Exception as exc:
+        emit("error", case_id=case_id, phase=phase,
+             error_type=type(exc).__name__, error_message=str(exc))
+        traceback.print_exc()
+        raise SystemExit(1)
+
+
+def append_journal(path, event):
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(event, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def read_journal(path):
+    if not path.exists():
+        return []
+    rows = []
+    for line_no, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"journal line {line_no} is malformed: {exc}") from exc
+    return rows
+
+
+def decode_log_events(path):
+    events = []
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith(EVENT_PREFIX):
+            try:
+                events.append(json.loads(line[len(EVENT_PREFIX):]))
+            except json.JSONDecodeError:
+                pass
+    return events
+
+
+def run_one(case, kind, output_dir, timeout_seconds, journal):
+    case_id = case["case_id"]
+    attempt_id = f"{int(time.time_ns())}_{kind}_{case_id}"
+    logs = output_dir / "logs"
+    logs.mkdir(exist_ok=True)
+    stdout_path = logs / f"{attempt_id}.stdout.txt"
+    stderr_path = logs / f"{attempt_id}.stderr.txt"
+    append_journal(journal, {"kind": "start", "utc": utc_now(), "attempt_id": attempt_id,
+                             "case_id": case_id, "opcode": case["opcode"], "role": kind})
+    started = time.monotonic()
+    timed_out = False
+    interrupted = False
+    return_code = None
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                                 "--child", case_id, "--scan-dir", str(SCAN)], cwd=ROOT,
+                                stdout=stdout, stderr=stderr, start_new_session=True)
+        try:
+            return_code = proc.wait(timeout=timeout_seconds)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            timed_out = isinstance(exc, subprocess.TimeoutExpired)
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                return_code = proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                return_code = proc.wait(timeout=10)
+    events = decode_log_events(stdout_path)
+    last_phase = next((e["phase"] for e in reversed(events)
+                       if e.get("kind") == "phase_start"), None)
+    result_event = next((e for e in reversed(events) if e.get("kind") == "result"), None)
+    error_event = next((e for e in reversed(events) if e.get("kind") == "error"), None)
+    if timed_out:
+        outcome = "timeout"
+    elif interrupted:
+        outcome = "interrupted"
+    elif result_event is not None and return_code == 0:
+        outcome = result_event["outcome"]
+    elif error_event is not None:
+        outcome = "error"
+    else:
+        outcome = "process_exit"
+    row = {
+        "kind": "attempt", "utc": utc_now(), "attempt_id": attempt_id,
+        "role": kind, "case_id": case_id, "opcode": case["opcode"],
+        "outcome": outcome, "return_code": return_code,
+        "timed_out": timed_out, "interrupted": interrupted,
+        "timeout_seconds": timeout_seconds,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "last_phase": last_phase, "result": result_event, "error": error_event,
+        "stdout_log": str(stdout_path.relative_to(output_dir)),
+        "stderr_log": str(stderr_path.relative_to(output_dir)),
+        "stdout_sha256": sha256(stdout_path.read_bytes()),
+        "stderr_sha256": sha256(stderr_path.read_bytes()),
+        "stdout_tail": stdout_path.read_text(errors="replace")[-4000:],
+        "stderr_tail": stderr_path.read_text(errors="replace")[-4000:],
+    }
+    append_journal(journal, row)
+    print(json.dumps({k: row[k] for k in ("role", "case_id", "opcode", "outcome",
+                                          "last_phase", "elapsed_seconds")}), flush=True)
+    return row
+
+
+def summarize(manifest, journal_rows):
+    attempts = [row for row in journal_rows if row.get("kind") == "attempt"]
+    cases = {row["opcode"]: row for row in attempts if row["role"] == "candidate"}
+    counts = {}
+    for row in cases.values():
+        counts[row["outcome"]] = counts.get(row["outcome"], 0) + 1
+    return {"experiment": manifest["experiment"], "updated_utc": utc_now(),
+            "completed_candidates": len(cases), "total_candidates": 128,
+            "outcome_counts": counts, "cases": {str(k): v for k, v in sorted(cases.items())},
+            "canary_attempts": [row for row in attempts if row["role"] == "canary"],
+            "incomplete_starts": [row for row in journal_rows if row.get("kind") == "start"
+                                  and not any(a["attempt_id"] == row["attempt_id"] for a in attempts)]}
+
+
+def render_html(summary):
+    colors = {"untested": "#ced4da", "x_plus_one": "#49ae7b",
+              "different_output": "#557de8", "error": "#e7a845",
+              "timeout": "#e26666", "process_exit": "#a974ce", "interrupted": "#808080"}
+    cells = []
+    for opcode in range(128):
+        row = summary["cases"].get(str(opcode))
+        outcome = row["outcome"] if row else "untested"
+        title = f"0x{opcode:02x}: {outcome}"
+        if row:
+            title += f"; phase={row.get('last_phase')}; elapsed={row.get('elapsed_seconds')}s"
+            if row.get("error"):
+                title += f"; {row['error'].get('error_type')}: {row['error'].get('error_message')}"
+        cells.append(f'<div class="tile" title="{html.escape(title, quote=True)}" '
+                     f'style="background:{colors.get(outcome, "#808080")}">'
+                     f'{opcode:02x}<small>{html.escape(outcome)}</small></div>')
+    legend = " ".join(f'<span><i style="background:{color}"></i>{html.escape(name)}</span>'
+                      for name, color in colors.items())
+    table_rows = []
+    for opcode, row in sorted(((int(k), v) for k, v in summary["cases"].items())):
+        result = row.get("result") or {}
+        error = row.get("error") or {}
+        sample = json.dumps(result.get("first_eight", []))
+        issue = f"{error.get('error_type', '')}: {error.get('error_message', '')}" if error else ""
+        stdout = html.escape(row["stdout_log"], quote=True)
+        stderr = html.escape(row["stderr_log"], quote=True)
+        table_rows.append(
+            f"<tr><td>0x{opcode:02x}</td><td>{html.escape(row['outcome'])}</td>"
+            f"<td>{html.escape(str(row.get('last_phase')))}</td>"
+            f"<td>{html.escape(sample)}</td><td>{html.escape(issue)}</td>"
+            f'<td><a href="{stdout}">stdout</a> · <a href="{stderr}">stderr</a></td></tr>')
+    return ("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">"
+            "<title>Viperfish VALU0 opcode scan</title><style>"
+            "body{font:16px system-ui;margin:2rem;max-width:1100px;color:#16222b}"
+            ".grid{display:grid;grid-template-columns:repeat(16,minmax(0,1fr));gap:6px}"
+            ".tile{border-radius:5px;padding:8px 3px;text-align:center;font:600 15px monospace}"
+            ".tile small{display:block;font:10px system-ui;overflow:hidden;white-space:nowrap}"
+            ".legend{display:flex;flex-wrap:wrap;gap:12px;margin:1.5rem 0}"
+            ".legend span{display:flex;align-items:center;gap:4px}.legend i{width:13px;height:13px;display:inline-block}"
+            "table{border-collapse:collapse;width:100%;margin-top:2rem}th,td{border-bottom:1px solid #ddd;padding:7px;text-align:left;vertical-align:top}"
+            "td:nth-child(4){font:12px monospace;max-width:330px;overflow-wrap:anywhere}"
+            "</style><h1>Viperfish VALU0 opcode scan</h1>"
+            "<p>Each tile is one 7-bit opcode value in the active vector ALU slot of the x+1 program."
+            " It is not a complete instruction or a whole-ISA map. Colors describe observations, not validity.</p>"
+            f"<p>{summary['completed_candidates']} of 128 candidates completed.</p>"
+            f'<div class="legend">{legend}</div><div class="grid">{"".join(cells)}</div>'
+            "<h2>Observed candidates</h2><table><thead><tr><th>Opcode</th><th>Outcome</th>"
+            "<th>Last phase</th><th>First 8 values</th><th>Error</th><th>Logs</th></tr></thead>"
+            f'<tbody>{"".join(table_rows)}</tbody></table>'
+            "<p>See summary.json and journal.jsonl for exact results and full logs.</p></html>")
+
+
+def write_reports(output_dir, manifest, journal_rows):
+    summary = summarize(manifest, journal_rows)
+    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (output_dir / "index.html").write_text(render_html(summary))
+    return summary
+
+
+def archive_reports(output_dir, summary):
+    temporary = output_dir / "diagnostics.tgz.tmp"
+    destination = output_dir / "diagnostics.tgz"
+    with tarfile.open(temporary, "w:gz") as archive:
+        for path in (MANIFEST, SCAN / "trees.pkl", output_dir / "run_info.json",
+                     output_dir / "journal.jsonl", output_dir / "summary.json",
+                     output_dir / "index.html"):
+            if path.exists():
+                arcname = (Path("scan") / path.relative_to(SCAN)) if path.is_relative_to(SCAN) else (Path("results") / path.relative_to(output_dir))
+                archive.add(path, arcname=arcname)
+        logs = output_dir / "logs"
+        if logs.exists():
+            for path in sorted(logs.iterdir()):
+                if path.is_file():
+                    archive.add(path, arcname=Path("results") / path.relative_to(output_dir))
+        attempted = {int(k) for k in summary["cases"]}
+        attempted.add(12)
+        for opcode in sorted(attempted):
+            path = SCAN / "artifacts" / f"op_{opcode:02x}.pkl"
+            archive.add(path, arcname=Path("scan") / path.relative_to(SCAN))
+    os.replace(temporary, destination)
+
+
+def parent(args):
+    manifest, manifest_sha = load_manifest()
+    validated = check_artifacts(manifest)
+    if args.validate_only:
+        print(json.dumps({"manifest_sha256": manifest_sha, **validated}))
+        return
+    output_dir = Path(args.output_dir).resolve() if args.output_dir else SCAN.parent / "vf_alu0_scan_results"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    run_info_path = output_dir / "run_info.json"
+    if run_info_path.exists():
+        run_info = json.loads(run_info_path.read_text())
+        if run_info["manifest_sha256"] != manifest_sha:
+            raise ValueError("existing results belong to a different manifest")
+    else:
+        run_info = {"manifest_sha256": manifest_sha, "started_utc": utc_now(),
+                    "host": platform.platform(), "python": platform.python_version(),
+                    "artifact_validation": validated}
+        run_info_path.write_text(json.dumps(run_info, indent=2) + "\n")
+    journal = output_dir / "journal.jsonl"
+    journal_rows = read_journal(journal)
+    already_done = {row["opcode"] for row in journal_rows
+                    if row.get("kind") == "attempt" and row.get("role") == "candidate"}
+    ordered = {case["opcode"]: case for case in manifest["cases"]}
+    pending = [ordered[opcode] for opcode in manifest["candidate_order"]
+               if opcode not in already_done][:args.max_cases]
+    if not pending:
+        summary = write_reports(output_dir, manifest, journal_rows)
+        archive_reports(output_dir, summary)
+        print("No pending candidates in this batch.")
+        return
+    canary = ordered[12]
+    stop_reason = None
+    try:
+        first = run_one(canary, "canary", output_dir, args.timeout, journal)
+        journal_rows = read_journal(journal)
+        summary = write_reports(output_dir, manifest, journal_rows)
+        archive_reports(output_dir, summary)
+        if first["outcome"] != "x_plus_one":
+            stop_reason = "initial_canary_failed"
+        else:
+            for case in pending:
+                row = run_one(case, "candidate", output_dir, args.timeout, journal)
+                journal_rows = read_journal(journal)
+                summary = write_reports(output_dir, manifest, journal_rows)
+                archive_reports(output_dir, summary)
+                recovery = run_one(canary, "canary", output_dir, args.timeout, journal)
+                journal_rows = read_journal(journal)
+                summary = write_reports(output_dir, manifest, journal_rows)
+                archive_reports(output_dir, summary)
+                if recovery["outcome"] != "x_plus_one":
+                    stop_reason = f"canary_failed_after_{case['case_id']}"
+                    break
+                if row["outcome"] in ("timeout", "process_exit", "interrupted"):
+                    stop_reason = f"stopped_after_{row['outcome']}_{case['case_id']}"
+                    break
+    except KeyboardInterrupt:
+        stop_reason = "interrupted_by_user"
+    finally:
+        journal_rows = read_journal(journal)
+        summary = write_reports(output_dir, manifest, journal_rows)
+        summary["stop_reason"] = stop_reason
+        (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        archive_reports(output_dir, summary)
+    print(json.dumps({"completed_candidates": summary["completed_candidates"],
+                      "stop_reason": stop_reason,
+                      "diagnostics": str(output_dir / "diagnostics.tgz"),
+                      "visualization": str(output_dir / "index.html")}))
+
+
+def main():
+    global SCAN, MANIFEST
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--child", metavar="CASE_ID", help=argparse.SUPPRESS)
+    parser.add_argument("--scan-dir", type=Path,
+                        help="directory containing the prepared manifest and artifacts")
+    parser.add_argument("--validate-only", action="store_true")
+    parser.add_argument("--max-cases", type=int, default=8,
+                        help="maximum new candidates this invocation (default: 8)")
+    parser.add_argument("--timeout", type=int, default=45,
+                        help="seconds allowed for each child process (default: 45)")
+    parser.add_argument("--output-dir", type=str)
+    args = parser.parse_args()
+    if args.scan_dir:
+        SCAN = args.scan_dir.resolve()
+    elif not SCAN.exists() and (ROOT.parent / "vf_alu0_scan_0.0.50").exists():
+        SCAN = ROOT.parent / "vf_alu0_scan_0.0.50"
+    MANIFEST = SCAN / "manifest.json"
+    if args.child:
+        child(args.child)
+    else:
+        if not 1 <= args.max_cases <= 128 or not 5 <= args.timeout <= 300:
+            parser.error("max-cases must be 1..128 and timeout must be 5..300 seconds")
+        parent(args)
+
+
+if __name__ == "__main__":
+    main()
