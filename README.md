@@ -15,6 +15,10 @@ The first four TPU runs reached 75 opcode values. [VF_ALU_SCAN_RESULTS.md](VF_AL
 records their observations, the decoder names, and the limits of
 what this one program can establish.
 
+For a single run across compiler-generated vector, scalar, memory, DMA, and
+matrix programs, see [BUNDLE_CAMPAIGN.md](BUNDLE_CAMPAIGN.md). This campaign
+records observed bundle-family coverage and all four vector ALU slot counts.
+
 ## Prepare
 
 On a TPU VM with JAX and libtpu, capture the x+1 program:
