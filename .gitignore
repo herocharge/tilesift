@@ -6,6 +6,11 @@ __pycache__/
 *.tgz
 vf_alu0_scan_*/
 vf_alu0_scan_results/
+bundle_campaign_results/
+diagnostics.tgz
+diagnostics.tgz.tmp
+*.npy
+.DS_Store
 tpu_executable_capture*/
 *.log
 

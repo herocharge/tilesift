@@ -1,10 +1,21 @@
-# TPU ISA explorer
+# TileSift
 
-This repository contains a reproducible, bounded experiment for a **single
-Viperfish TensorCore vector ALU opcode field**. It starts from a working
-JAX x+1 executable, changes the live VALU0 opcode at bundle `1:0x96`, and
-records how each value behaves on the user's TPU. The detailed field map,
-runner behavior, and interpretation are in [VF_ALU_SCAN.md](VF_ALU_SCAN.md).
+TileSift is a source-only workbench for mapping TPU TensorCore instruction
+bundles. Its main campaign compiles 22 ordinary JAX kernels, runs them on a
+TPU, and records the final assembly, serialized executables, slot coverage,
+outputs, and timing. See [BUNDLE_CAMPAIGN.md](BUNDLE_CAMPAIGN.md) for the
+coverage limits and full run guide.
+
+From a checkout on a TPU host with JAX and libtpu installed:
+
+```sh
+python3 run_bundle_campaign.py --timeout 300
+```
+
+The older, bounded VALU0 opcode experiment is also included. It starts from a
+working JAX x+1 executable, changes the live VALU0 opcode at bundle `1:0x96`,
+and records how each value behaves on the user's TPU. Its field map, runner,
+and interpretation are in [VF_ALU_SCAN.md](VF_ALU_SCAN.md).
 
 The generated scan data and TPU results are deliberately outside Git. The
 repository contains source code only. The known reference program was built
@@ -15,9 +26,8 @@ The first four TPU runs reached 75 opcode values. [VF_ALU_SCAN_RESULTS.md](VF_AL
 records their observations, the decoder names, and the limits of
 what this one program can establish.
 
-For a single run across compiler-generated vector, scalar, memory, DMA, and
-matrix programs, see [BUNDLE_CAMPAIGN.md](BUNDLE_CAMPAIGN.md). This campaign
-records observed bundle-family coverage and all four vector ALU slot counts.
+Generated executables, dumps, result directories, and diagnostics archives
+are ignored by Git and should stay on the TPU host.
 
 ## Prepare
 

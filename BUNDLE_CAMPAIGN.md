@@ -1,4 +1,4 @@
-# Compiler generated TPU bundle campaign
+# TileSift compiler generated bundle campaign
 
 This is one run over 22 ordinary JAX kernels. The corpus varies vector ALU
 operations and operand counts, vector memory access, scalar control flow,
@@ -8,8 +8,7 @@ case. It does not edit executable bytes or probe undocumented encodings.
 
 ## Run on the TPU
 
-Extract `tpu_bundle_campaign_0.0.50.tgz` on the TPU host. From its extracted
-`tpu_isa_sifter` directory, run:
+From a TileSift checkout on the TPU host, run:
 
 ```bash
 python3 run_bundle_campaign.py --results-dir ./bundle_campaign_results --timeout 300
@@ -46,7 +45,8 @@ python3 run_bundle_campaign.py --list
   duration, timeout, exit status, and logs.
 - `bundle_campaign_results/diagnostics.tgz` is rebuilt after every attempt.
   It contains the source, logs, serialized seeds, output arrays and hashes,
-  final and pre overlay assembly, and reports. Share this file for analysis.
+  final and pre overlay assembly, and reports. Keep this archive local; it is
+  ignored by Git. Share it privately only when you want help analyzing a run.
 
 Family counts are from assembly files that the compiler emitted, including
 runtime loader code. They show that a family appeared in the program, not
