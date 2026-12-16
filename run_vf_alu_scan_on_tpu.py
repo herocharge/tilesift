@@ -48,6 +48,7 @@ KNOWN_OPCODE_NAMES = {
     0x05: "vector_integer_multiply",
     0x06: "vector_bitwise_and",
     0x07: "vector_bitwise_or",
+    0x08: "vector_bitwise_xor",
     0x09: "vector_logical_shift_left",
     0x0a: "vector_logical_shift_right",
     0x0b: "vector_arithmetic_shift_right",
@@ -55,6 +56,13 @@ KNOWN_OPCODE_NAMES = {
     0x0d: "vector_float_subtract",
     0x0e: "vector_float_multiply",
     0x0f: "vector_float_max",
+    0x10: "vector_float_min",
+    0x11: "vector_relux",
+    0x12: "vector_clamp",
+    0x13: "vector_convert_f32_to_bf8_stochastic",
+    0x14: "vector_convert_f32_to_bf16_stochastic",
+    0x15: "vector_convert_f32_to_hf16_stochastic",
+    0x16: "vector_move",
     0x7f: "vector_select_not_vmsk15",
 }
 

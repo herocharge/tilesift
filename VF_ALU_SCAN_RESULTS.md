@@ -74,6 +74,36 @@ complete encoded instruction. Its direct x+1 canary then succeeded, as did
 the remaining candidates and canaries. This is one observed failure of this
 particular encoding on libtpu 0.0.50.
 
+## Third batch (`diagnostics-3.tgz`)
+
+The third run reached 24 completed candidates overall, with 27 of 27
+successful canaries. The earlier `0x02` execution error remains the only
+error; this batch had no errors, timeouts, or incomplete starts. The 24
+attempted images match the manifest hashes, code hashes, Riegeli record
+hashes, and expected single-field edits. All 50 returned vectors and 102
+logs match their recorded hashes.
+
+| Opcode | Name in local libtpu 0.0.51 decoder | Observation |
+|---|---|---|
+| `0x08` | `vector_bitwise_xor` | 128/128 raw words equal `bits(1.0) ^ bits(x)` |
+| `0x10` | `vector_float_min` | `min(x, 1)` |
+| `0x11` | `vector_relux` | same output as `0x10` for this input |
+| `0x12` | `vector_clamp` | same output as `0x10` for this input |
+| `0x13` | `vector_convert_f32_to_bf8_stochastic` | low byte contains BF8-like values; high 24 bits are all ones |
+| `0x14` | `vector_convert_f32_to_bf16_stochastic` | low 16 bits match BF16 for 128/128 inputs; high 16 bits are all ones |
+| `0x15` | `vector_convert_f32_to_hf16_stochastic` | low 16 bits match IEEE half for 128/128 inputs; high 16 bits are all ones |
+| `0x16` | `vector_move` | 128 copies of `1.0` |
+
+The three conversion results display as `nan` when the program reads each
+whole 32-bit word as float32, because their observed high bits are ones.
+The low bits reveal the narrower values. For `0x13`, the low byte equals the
+top byte of an exact float16 representation for 24 inputs and is one greater
+for the other 104; that is consistent with the decoder's stochastic BF8
+rounding name, but one run does not establish its probability distribution.
+The equal results of `0x10` through `0x12` do not make those operations
+equivalent: this input and the retained operand selectors do not distinguish
+their full semantics.
+
 ## Next invocation
 
 Run the same scanner command again in the same extracted scan directory:
@@ -82,7 +112,7 @@ Run the same scanner command again in the same extracted scan directory:
 python3 run_vf_alu_scan_on_tpu.py
 ```
 
-It resumes from the journal and tests `0x08` and `0x10` through `0x16`, eight new
+It resumes from the journal and tests `0x17` through `0x1e`, eight new
 values, with a canary after each. Send the refreshed
 `vf_alu0_scan_results/diagnostics.tgz` afterward. If the runner stops after
 an abnormal case, preserve that archive before changing anything.
